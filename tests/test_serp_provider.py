@@ -133,3 +133,74 @@ class TestQuerySerpbase:
 
         # First call has no prior _last_call_at within the window, second should sleep.
         assert len(sleep_calls) >= 1
+
+
+def _askcrawl_response(payload: dict):
+    resp = Mock()
+    resp.raise_for_status = Mock()
+    resp.json = Mock(return_value=payload)
+    return resp
+
+
+def _askcrawl_job(pending: int = 0) -> dict:
+    return {"data": {"item": {"id": "job-1", "counts": {"pending": pending}, "retry_after_seconds": 1}}}
+
+
+class TestQueryAskcrawl:
+    """askcrawl.com runs each search as a job: submit, poll while pending, read the answer."""
+
+    def _patch(self, monkeypatch, answer: dict, polls: int = 0):
+        sent = {}
+
+        def _post(url, headers, json, timeout):
+            sent["post"] = {"url": url, "headers": headers, "json": json}
+            return _askcrawl_response(_askcrawl_job(pending=1 if polls else 0))
+
+        calls = {"jobs": 0}
+
+        def _get(url, headers, timeout, params=None):
+            assert "X-Max-Price" not in headers  # reads refuse the price cap
+            if "/jobs/" in url:
+                calls["jobs"] += 1
+                return _askcrawl_response(_askcrawl_job(pending=0 if calls["jobs"] >= polls else 1))
+            assert params == {"job_id": "job-1"}
+            return _askcrawl_response({"data": {"items": [answer]}})
+
+        monkeypatch.setattr("requests.post", _post)
+        monkeypatch.setattr("requests.get", _get)
+        return sent, calls
+
+    def test_overview_keeps_used_and_undisclosed_sources(self, monkeypatch):
+        sent, calls = self._patch(
+            monkeypatch,
+            {
+                "status": "answered",
+                "text": "Acme is a CRM.",
+                "citations": [
+                    {"url": "https://acme.com/", "cited": True},
+                    {"url": "https://review.com/acme", "cited": None},
+                    {"url": "https://unused.com/", "cited": False},
+                ],
+                "search_page": {"results": [{"title": "Acme", "url": "https://acme.com/", "snippet": None}]},
+            },
+            polls=2,
+        )
+        result = serp_provider.query_askcrawl("best CRM", api_key="ac-test", gl="de")
+
+        assert result.ai_overview_present is True
+        assert result.ai_overview_sources == ["https://acme.com/", "https://review.com/acme"]
+        assert result.organic == [SerpResult(title="Acme", url="https://acme.com/", snippet="")]
+        assert calls["jobs"] == 2
+        assert sent["post"]["json"]["country"] == "DE"
+        assert sent["post"]["headers"]["Authorization"] == "Bearer ac-test"
+
+    def test_no_answer_is_a_result_not_an_error(self, monkeypatch):
+        self._patch(monkeypatch, {"status": "no_answer", "text": None, "citations": [], "search_page": None})
+        result = serp_provider.query_askcrawl("q", api_key="ac-test")
+        assert result.error is None
+        assert result.ai_overview_present is False
+
+    def test_failed_capture_is_an_error(self, monkeypatch):
+        self._patch(monkeypatch, {"status": "failed", "failure_reason": "timeout"})
+        result = serp_provider.query_askcrawl("q", api_key="ac-test")
+        assert result.error == "askcrawl: failed (timeout)"

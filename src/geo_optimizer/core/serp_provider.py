@@ -154,3 +154,78 @@ def query_serpbase(query: str, *, api_key: str, hl: str = "en", gl: str = "us") 
         )
 
     return SerpResponse(organic=organic)
+
+
+ASKCRAWL_API_URL = "https://api.askcrawl.com/v1"
+_ASKCRAWL_TIMEOUT = 60
+# Google can load an AI Overview after the rest of the page, so the service runs each search as a job.
+_ASKCRAWL_MAX_WAIT = 300
+# The full tier ($0.0047 a search) returns organic results next to the Overview. This cap refuses anything dearer.
+_ASKCRAWL_MAX_PRICE = "0.005"
+
+
+def query_askcrawl(query: str, *, api_key: str, hl: str = "en", gl: str = "us") -> SerpResponse:
+    """Run a Google search via askcrawl.com and read its AI Overview and organic results.
+
+    Args:
+        query: Search query text.
+        api_key: AskCrawl API key (ASKCRAWL_API_KEY).
+        hl: Accepted for parity with query_serpbase; the service uses the country's main language.
+        gl: Country code (default "us").
+
+    Returns:
+        SerpResponse. ``ai_overview_present`` is False when Google showed no Overview, which the
+        service reports as its own status (``no_answer``), separate from a failed capture.
+    """
+    import requests
+
+    headers = {"Authorization": f"Bearer {api_key}"}
+    body = {
+        "prompts": [query],
+        "engines": ["google.ai_overview"],
+        "samples": 1,
+        "country": gl.upper(),
+        "tier": "full",
+        "wait": 50,
+    }
+    try:
+        resp = requests.post(
+            f"{ASKCRAWL_API_URL}/answers",
+            headers={**headers, "X-Max-Price": _ASKCRAWL_MAX_PRICE},
+            json=body,
+            timeout=_ASKCRAWL_TIMEOUT,
+        )
+        resp.raise_for_status()
+        job = resp.json()["data"]["item"]
+        deadline = time.monotonic() + _ASKCRAWL_MAX_WAIT
+        while job.get("counts", {}).get("pending"):
+            if time.monotonic() > deadline:
+                return SerpResponse(error=f"TimeoutError: job {job['id']} is still running")
+            time.sleep(job.get("retry_after_seconds") or 5)
+            resp = requests.get(f"{ASKCRAWL_API_URL}/jobs/{job['id']}", headers=headers, timeout=_ASKCRAWL_TIMEOUT)
+            resp.raise_for_status()
+            job = resp.json()["data"]["item"]
+        resp = requests.get(
+            f"{ASKCRAWL_API_URL}/answers", headers=headers, params={"job_id": job["id"]}, timeout=_ASKCRAWL_TIMEOUT
+        )
+        resp.raise_for_status()
+        answer = resp.json()["data"]["items"][0]
+    except Exception as exc:
+        logger.warning("askcrawl query failed: %s: %s", type(exc).__name__, exc)
+        return SerpResponse(error=f"{type(exc).__name__}: {exc}")
+
+    if answer["status"] not in ("answered", "no_answer"):
+        return SerpResponse(error=f"askcrawl: {answer['status']} ({answer.get('failure_reason')})")
+
+    organic = [
+        SerpResult(title=r.get("title") or "", url=r.get("url") or "", snippet=r.get("snippet") or "")
+        for r in (answer.get("search_page") or {}).get("results") or []
+    ]
+    # ``cited`` is False for a page the search only found; None means Google did not show which.
+    sources = [c["url"] for c in answer.get("citations") or [] if c.get("url") and c.get("cited") is not False]
+    return SerpResponse(
+        organic=organic,
+        ai_overview_present=answer["status"] == "answered",
+        ai_overview_text=answer.get("text") or "",
+        ai_overview_sources=sources,
+    )
